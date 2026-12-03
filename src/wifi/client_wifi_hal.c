@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <fcntl.h>
+#include <ctype.h>
 #include <stdbool.h>
 #include "wifi_hal.h"
 #include "client_wifi_hal.h"
@@ -384,6 +385,24 @@ INT wifi_getSTABSSID(INT ssidIndex, CHAR *output_string)
     return RETURN_OK;
 }
 
+/* Accept only xx:xx:xx:xx:xx:xx before a MAC reaches a shell command */
+static int isValidMac(const char *mac)
+{
+    int i;
+
+    if (mac == NULL || strlen(mac) != 17)
+        return 0;
+    for (i = 0; i < 17; i++) {
+        if (i % 3 == 2) {
+            if (mac[i] != ':')
+                return 0;
+        } else if (!isxdigit((unsigned char)mac[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 INT wifi_setSTABSSID(INT ssidIndex, CHAR *input_string)
 {
     char cmd[128] = {0};
@@ -391,6 +410,8 @@ INT wifi_setSTABSSID(INT ssidIndex, CHAR *input_string)
     char ssid_ifname[128];
     char buf[128] = {0};
 
+    if (!isValidMac(input_string))
+        return RETURN_ERR;
     ret = wifi_getSTAName(ssidIndex, ssid_ifname);
     if (ret != RETURN_OK)
         return RETURN_ERR;
@@ -688,6 +709,8 @@ INT wifi_createSTAInterface(INT ssidIndex, char *bssid, BOOL wds_flag)
     int phyIndex = 0;
     int ret = 0;
 
+    if (!isValidMac(bssid))
+        return RETURN_ERR;
     ret = wifi_getSTAName(ssidIndex, ssid_ifname);
     if (ret != RETURN_OK)
         return RETURN_ERR;

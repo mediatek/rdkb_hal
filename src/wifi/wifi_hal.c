@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <ctype.h>
 #include <stdbool.h>
 #include "wifi_hal.h"
@@ -448,6 +450,166 @@ static int _syscmd(char *cmd, char *retBuf, int retBufSize)
     return cmd_ret >> 8;
 }
 
+/*
+ * Run a program directly (no shell) and capture stdout into buf.
+ * Use this instead of _syscmd() whenever any argument is not a literal.
+ * Returns the exit status, or RETURN_ERR if the program could not be run.
+ */
+static int _exec_read_fd(char *const argv[], char *buf, size_t size, int merge_stderr);
+static int _exec_read(char *const argv[], char *buf, size_t size)
+{
+    return _exec_read_fd(argv, buf, size, 0);
+}
+/* same, but stderr is captured too (replaces "cmd 2>&1") */
+static int _exec_read_err(char *const argv[], char *buf, size_t size)
+{
+    return _exec_read_fd(argv, buf, size, 1);
+}
+
+static int _exec_read_fd(char *const argv[], char *buf, size_t size, int merge_stderr)
+{
+    int pfd[2], status = 0;
+    pid_t pid;
+    size_t total = 0;
+    ssize_t n;
+
+    if (buf == NULL || size == 0)
+        return RETURN_ERR;
+    buf[0] = '\0';
+    if (pipe(pfd) != 0)
+        return RETURN_ERR;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return RETURN_ERR;
+    }
+    if (pid == 0) {
+        int nul = merge_stderr ? -1 : open("/dev/null", O_WRONLY);
+        dup2(pfd[1], STDOUT_FILENO);
+        if (merge_stderr)
+            dup2(pfd[1], STDERR_FILENO);
+        else if (nul >= 0)
+            dup2(nul, STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    while (total < size - 1 && (n = read(pfd[0], buf + total, size - 1 - total)) > 0)
+        total += (size_t)n;
+    buf[total] = '\0';
+    /* drain so the child never blocks on a full pipe */
+    {
+        char drain[256];
+        while (read(pfd[0], drain, sizeof(drain)) > 0)
+            ;
+    }
+    close(pfd[0]);
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : RETURN_ERR;
+}
+
+/* Replacement for "... | grep KEY= | cut -d= -f2": copy the value of the first "KEY=" line */
+static int _kv_get(const char *text, const char *key, char *out, size_t size)
+{
+    size_t klen = strlen(key);
+    const char *p = text;
+
+    if (out == NULL || size == 0)
+        return RETURN_ERR;
+    out[0] = '\0';
+    while (p && *p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t len = strcspn(p + klen + 1, "\r\n");
+            if (len >= size)
+                len = size - 1;
+            memcpy(out, p + klen + 1, len);
+            out[len] = '\0';
+            return RETURN_OK;
+        }
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return RETURN_ERR;
+}
+
+/* Replacement for "| awk '{print $1}'": keep only the first whitespace-separated field per line */
+static void _first_column(char *buf)
+{
+    char *r = buf, *w = buf;
+
+    while (*r) {
+        size_t f = strcspn(r, " \t\r\n");
+        size_t line = strcspn(r, "\n");
+        char *next = r + line + (r[line] == '\n' ? 1 : 0);
+
+        if (f) {
+            memmove(w, r, f);   /* w <= r, and the line's tail is skipped via "next" */
+            w += f;
+            *w++ = '\n';
+        }
+        r = next;
+    }
+    *w = '\0';
+}
+
+/* Replacement for "| wc -l": number of non-empty lines */
+static int _count_lines(const char *buf)
+{
+    int n = 0;
+    while (*buf) {
+        size_t l = strcspn(buf, "\n");
+        if (l)
+            n++;
+        buf += l;
+        if (*buf == '\n')
+            buf++;
+    }
+    return n;
+}
+
+/* hostapd_cli -i <ifname> <cmd> without a shell; output goes to buf */
+static int _hostapd_cli(const char *ifname, const char *cmd, char *buf, size_t size)
+{
+    char *argv[] = {"hostapd_cli", "-i", (char *)ifname, (char *)cmd, NULL};
+    return _exec_read(argv, buf, size);
+}
+
+/* iw <ifname> del, no shell */
+static int _iw_del(const char *ifname)
+{
+    char out[64];
+    char *argv[] = {"iw", (char *)ifname, "del", NULL};
+    return _exec_read(argv, out, sizeof(out));
+}
+
+/* iw phyN interface add <ifname> type __ap [radios <idx>], no shell */
+static int _iw_add_ap(int phyId, const char *ifname, int radioIndex)
+{
+    char out[64], phy[16], radios[16];
+    char *argv[10];
+    int n = 0;
+
+    snprintf(phy, sizeof(phy), "phy%d", single_wiphy ? 0 : phyId);
+    argv[n++] = "iw";
+    argv[n++] = phy;
+    argv[n++] = "interface";
+    argv[n++] = "add";
+    argv[n++] = (char *)ifname;
+    argv[n++] = "type";
+    argv[n++] = "__ap";
+    if (single_wiphy) {
+        snprintf(radios, sizeof(radios), "%d", radioIndex);
+        argv[n++] = "radios";
+        argv[n++] = radios;
+    }
+    argv[n] = NULL;
+    return _exec_read(argv, out, sizeof(out));
+}
+
 INT radio_index_to_phy(int radioIndex)
 {
     char cmd[128] = {0};
@@ -526,6 +688,19 @@ static int wifi_hostapdWrite(char *conf_file, struct params *list, int item_coun
 
     if (!conf_file || !list || item_count <= 0)
         return -1;
+
+    /* A newline/control char in a name or value would inject extra config lines */
+    for (i = 0; i < item_count; i++) {
+        const char *p;
+        if (!list[i].name || !list[i].value)
+            return -1;
+        for (p = list[i].name; *p; p++)
+            if ((unsigned char)*p < 0x20 || *p == 0x7f)
+                return -1;
+        for (p = list[i].value; *p; p++)
+            if ((unsigned char)*p < 0x20 || *p == 0x7f)
+                return -1;
+    }
 
     memset(found, 0, sizeof(found));
 
@@ -609,6 +784,8 @@ wifi_band wifi_index_to_band(int apIndex)
 }
 
 //For Getting Current Interface Name from corresponding hostapd configuration
+static int wifi_isSafeIfName(const char *name);
+
 static int wifi_GetInterfaceName(int apIndex, char *interface_name)
 {
     char config_file[128] = {0};
@@ -620,7 +797,9 @@ static int wifi_GetInterfaceName(int apIndex, char *interface_name)
 #ifdef DYNAMIC_IF_NAME
     snprintf(config_file, sizeof(config_file), "%s%d.conf", CONFIG_PREFIX, apIndex);
     wifi_hostapdRead(config_file, "interface", interface_name, 16);
-    if (strlen(interface_name) == 0)
+    interface_name[15] = '\0';
+    /* Name comes from a config file and is later used in shell commands */
+    if (!wifi_isSafeIfName(interface_name))
         return RETURN_ERR;
 #else
     snprintf(interface_name, 16, "%s%d", AP_PREFIX, apIndex);
@@ -637,34 +816,72 @@ void GetInterfaceName(char *interface_name, char *conf_file)
     WIFI_ENTRY_EXIT_DEBUG("Exiting %s:%d\n",__func__, __LINE__);
 }
 
+/* Interface names go into shell commands and grep patterns: allow only [A-Za-z0-9_.-] */
+static int wifi_isSafeIfName(const char *name)
+{
+    size_t i;
+
+    if (name == NULL || name[0] == '\0' || strlen(name) >= IFNAMSIZ)
+        return 0;
+    for (i = 0; name[i]; i++) {
+        if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '-' && name[i] != '.')
+            return 0;
+    }
+    return 1;
+}
+
+/* Run hostapd_cli directly (no shell) and check that it answers "OK" */
+static int wifi_hostapdCliSet(const char *ifname, const char *name, const char *value)
+{
+    int pfd[2];
+    pid_t pid;
+    char output[32] = {0};
+    ssize_t n;
+    int status;
+
+    if (pipe(pfd) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        char ifopt[IFNAMSIZ + 3];
+        snprintf(ifopt, sizeof(ifopt), "-i%s", ifname);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execlp("hostapd_cli", "hostapd_cli", ifopt, "SET", name, value, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    n = read(pfd[0], output, sizeof(output) - 1);
+    close(pfd[0]);
+    waitpid(pid, &status, 0);
+    if (n < 2 || strncmp(output, "OK", 2) != 0) {
+        fprintf(stderr, "hostapd_cli SET %s failed\n", name);
+        return -1;
+    }
+    return 0;
+}
+
 static int wifi_hostapdProcessUpdate(int apIndex, struct params *list, int item_count)
 {
     char interface_name[16] = {0};
+    int i;
+
     if (multiple_set == TRUE)
         return RETURN_OK;
-    char cmd[MAX_CMD_SIZE]="", output[32]="";
-    FILE *fp;
-    int i;
     //NOTE RELOAD should be done in ApplySSIDSettings
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    for(i=0; i<item_count; i++, list++)
-    {
-        if (snprintf(cmd, sizeof(cmd), "hostapd_cli -i%s SET %s %s",
-                     interface_name, list->name, list->value) >= (int)sizeof(cmd))
+    if (!wifi_isSafeIfName(interface_name))
+        return RETURN_ERR;
+    for (i = 0; i < item_count; i++, list++) {
+        if (wifi_hostapdCliSet(interface_name, list->name, list->value) != 0)
             return -1;
-        if((fp = popen(cmd, "r"))==NULL)
-        {
-            perror("popen failed");
-            return -1;
-        }
-        if(!fgets(output, sizeof(output), fp) || strncmp(output, "OK", 2))
-        {
-	    pclose(fp);
-            perror("fgets failed");
-            return -1;
-        }
-	pclose(fp);
     }
     return 0;
 }
@@ -679,22 +896,24 @@ static int wifi_reloadAp(int apIndex)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i %s reload", interface_name);
-    if (_syscmd(cmd, buf, sizeof(buf)) == RETURN_ERR)
+    if (!wifi_isSafeIfName(interface_name))
         return RETURN_ERR;
-
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i %s disable", interface_name);
-    if (_syscmd(cmd, buf, sizeof(buf)) == RETURN_ERR)
+    if (_hostapd_cli(interface_name, "reload", buf, sizeof(buf)) == RETURN_ERR)
         return RETURN_ERR;
-
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i %s enable", interface_name);
-    if (_syscmd(cmd, buf, sizeof(buf)) == RETURN_ERR)
+    if (_hostapd_cli(interface_name, "disable", buf, sizeof(buf)) == RETURN_ERR)
+        return RETURN_ERR;
+    if (_hostapd_cli(interface_name, "enable", buf, sizeof(buf)) == RETURN_ERR)
         return RETURN_ERR;
 
     return RETURN_OK;
 }
 
-INT File_Reading(CHAR *file, char *Value)
+/*
+ * Runs a shell pipeline and returns its first output line.
+ * "file" MUST be a literal or contain only values already checked by
+ * is_valid_ifname()/is_valid_mac(); never pass external strings.
+ */
+static INT File_Reading(CHAR *file, char *Value)
 {
     FILE *fp = NULL;
     char buf[MAX_CMD_SIZE] = {0};
@@ -704,17 +923,6 @@ INT File_Reading(CHAR *file, char *Value)
 
     if (!file || !Value)
         return RETURN_ERR;
-
-    /* Reject obvious shell metacharacters to prevent command injection */
-    {
-        size_t i;
-        for (i = 0; file[i]; i++) {
-            char c = file[i];
-            if (c == ';' || c == '|' || c == '&' || c == '`' ||
-                c == '$' || c == '>' || c == '<' || c == '\n' || c == '\r')
-                return RETURN_ERR;
-        }
-    }
 
     fp = popen(file, "r");
     if(fp == NULL)
@@ -1096,7 +1304,12 @@ static void macfilter_init()
 
     sprintf(acl_file_path,"/tmp/mac_filter.sh");
 
-    fp=fopen(acl_file_path,"w+");
+    {
+        int fd = open(acl_file_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0700);
+        fp = (fd >= 0) ? fdopen(fd, "w") : NULL;
+        if (fp == NULL && fd >= 0)
+            close(fd);
+    }
     if (fp == NULL) {
         fprintf(stderr, "%s: failed to open file %s.\n", __func__, acl_file_path);
         return;
@@ -1104,12 +1317,12 @@ static void macfilter_init()
     sprintf(buf,"#!/bin/sh \n");
     fprintf(fp,"%s\n",buf);
 
-    system("chmod 0777 /tmp/mac_filter.sh");
-
     for(index=0;index<=1;index++)
     {
         sprintf(config_file,"%s%d.conf",CONFIG_PREFIX,index);
         wifi_hostapdRead(config_file, "interface", iface, sizeof(iface));
+        if (!is_valid_ifname(iface))
+            continue;
         sprintf(buf,"syscfg get %dcountfilter",index);
         _syscmd(buf,count,sizeof(count));
         mac_entry=atoi(count);
@@ -1127,6 +1340,9 @@ static void macfilter_init()
              {
                  sprintf(buf,"syscfg get %dmacfilter%d",index,dev_count);
                  _syscmd(buf,tmp,sizeof(tmp));
+                 tmp[strcspn(tmp, "\r\n")] = '\0';
+                 if (!is_valid_mac(tmp))
+                     continue;
                  fprintf(stderr,"MAcs to be Allowed  *%s*  ###########\n",tmp);
                  sprintf(buf,"iptables -I WifiServices%d -m physdev --physdev-in %s -m mac --mac-source %s -j RETURN",index,iface,tmp);
                  fprintf(fp,"%s\n",buf);
@@ -1145,6 +1361,12 @@ static void macfilter_init()
              {
                   sprintf(buf,"syscfg get %dmacfilter%d",index,dev_count);
                   _syscmd(buf,tmp,sizeof(tmp));
+                  tmp[strcspn(tmp, "\r\n")] = '\0';
+                  if (!is_valid_mac(tmp))
+                      continue;
+                 tmp[strcspn(tmp, "\r\n")] = '\0';
+                 if (!is_valid_mac(tmp))
+                     continue;
                   fprintf(stderr,"MAcs to be blocked  *%s*  ###########\n",tmp);
                   sprintf(buf,"iptables -A WifiServices%d -m physdev --physdev-in %s -m mac --mac-source %s -j DROP",index,iface,tmp);
                   fprintf(fp,"%s\n",buf);
@@ -1270,8 +1492,12 @@ INT wifi_getRadioCountryCode(INT radioIndex, CHAR *output_string)
 
     if (wifi_GetInterfaceName(radioIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd,"hostapd_cli -i %s status driver | grep country | cut -d '=' -f2", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char raw[4096] = {0};
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "status", "driver", NULL};
+        _exec_read(argv, raw, sizeof(raw));
+        _kv_get(raw, "country", buf, sizeof(buf));
+    }
     if(strlen(buf) > 0)
         snprintf(output_string, 64, "%s", buf);
     else
@@ -1442,8 +1668,11 @@ INT wifi_getRadioEnable(INT radioIndex, BOOL *output_bool)      //RDKB
 	{
 		if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
 			continue;
-		sprintf(cmd, "hostapd_cli -i %s status | grep state | cut -d '=' -f2", interface_name);
-		_syscmd(cmd, buf, sizeof(buf));
+		{
+			char raw[4096] = {0};
+			_hostapd_cli(interface_name, "status", raw, sizeof(raw));
+			_kv_get(raw, "state", buf, sizeof(buf));
+		}
 
 		if(strncmp(buf, "ENABLED", 7) == 0 || strncmp(buf, "ACS", 3) == 0 ||
 			strncmp(buf, "HT_SCAN", 7) == 0 || strncmp(buf, "DFS", 3) == 0) {
@@ -1485,8 +1714,7 @@ INT wifi_setRadioEnable(INT radioIndex, BOOL enable)
                 fprintf(stderr, "Could not detach %s from hostapd daemon", interface_name);
 
             if (!(apIndex/max_radio_num)) {
-                snprintf(cmd, sizeof(cmd), "iw %s del", interface_name);
-                _syscmd(cmd, buf, sizeof(buf));
+                _iw_del(interface_name);
             }
         }
     }
@@ -1501,11 +1729,7 @@ INT wifi_setRadioEnable(INT radioIndex, BOOL enable)
             _syscmd(cmd, buf, sizeof(buf));
             if(*buf == '1') {
                 if (!(apIndex/max_radio_num)) {
-                    if (single_wiphy)
-                        snprintf(cmd, sizeof(cmd), "iw phy0 interface add %s type __ap radios %d", interface_name, radioIndex);
-                    else
-                        snprintf(cmd, sizeof(cmd), "iw phy%d interface add %s type __ap", phyId, interface_name);
-                    ret = _syscmd(cmd, buf, sizeof(buf));
+                    ret = _iw_add_ap(phyId, interface_name, radioIndex);
                     if ( ret == RETURN_ERR) {
                         fprintf(stderr, "VAP interface creation failed\n");
                         continue;
@@ -1768,6 +1992,8 @@ INT wifi_getRadioSupportedFrequencyBands(INT radioIndex, CHAR *output_string)	//
         ch2++;
 
 
+        if (!is_valid_ifname(ch2) || strspn(ch, "0123456789") != strlen(ch))
+                return RETURN_ERR;
         sprintf(cmd,"iwlist %s frequency|grep 'Channel %s'",ch2,ch);
 
         memset(buf,'\0',sizeof(buf));
@@ -1864,6 +2090,8 @@ INT wifi_getRadioOperatingFrequencyBand(INT radioIndex, CHAR *output_string) //T
     ch2++;
 
 
+    if (!is_valid_ifname(ch2) || strspn(ch1, "0123456789") != strlen(ch1))
+        return RETURN_ERR;
     sprintf(cmd,"iwlist %s frequency|grep 'Channel %s'",ch2,ch1);
     memset(buf,'\0',sizeof(buf));
     if(_syscmd(cmd,buf,sizeof(buf))==RETURN_ERR)
@@ -3031,10 +3259,23 @@ INT wifi_setRadioOperatingChannelBandwidth(INT radioIndex, CHAR *bandwidth) //Tr
 //Getting current radio extension channel
 INT wifi_halgetRadioExtChannel(CHAR *file,CHAR *Value)
 {
-    CHAR buf[150] = {0};
-    CHAR cmd[150] = {0};
-    sprintf(cmd,"%s%s%s","cat ",file," | grep -w ht_capab=");
-    _syscmd(cmd, buf, sizeof(buf));
+    CHAR line[512] = {0};
+    CHAR buf[512] = {0};
+    FILE *fp;
+
+    if (file == NULL || Value == NULL)
+        return RETURN_ERR;
+    /* read the file directly; "file" must never reach a shell */
+    fp = fopen(file, "r");
+    if (fp == NULL)
+        return RETURN_ERR;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "ht_capab=", 9) == 0) {
+            snprintf(buf, sizeof(buf), "%s", line);
+            break;
+        }
+    }
+    fclose(fp);
     if(NULL != strstr(buf,"HT40+"))
         strcpy(Value,"AboveControlChannel");
     else if(NULL != strstr(buf,"HT40-"))
@@ -3528,8 +3769,11 @@ INT wifi_getRadioBeaconPeriod(INT radioIndex, UINT *output)
 
     if (wifi_GetInterfaceName(radioIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd),  "hostapd_cli -i %s status | grep beacon_int | cut -d '=' -f2 | tr -d '\n'", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "status", raw, sizeof(raw));
+        _kv_get(raw, "beacon_int", buf, sizeof(buf));
+    }
     *output = atoi(buf);
 
     WIFI_ENTRY_EXIT_DEBUG("Exiting %s:%d\n",__func__, __LINE__);
@@ -3764,6 +4008,8 @@ INT wifi_halGetIfStats(char *ifname, wifi_radioTrafficStats2_t *pStats)
 
     if (ifname == NULL || strlen(ifname) <= 1)
         return RETURN_OK;
+    if (!is_valid_ifname(ifname))
+        return RETURN_ERR;
 
     snprintf(buf, sizeof(buf), "ifconfig -a %s > /tmp/Radio_Stats.txt", ifname);
     system(buf);
@@ -4451,9 +4697,11 @@ INT wifi_getBasicTrafficStats(INT apIndex, wifi_basicTrafficStats_t *output_stru
         return RETURN_ERR;
     output_struct->wifi_BytesSent = atoi(pos+strlen("TX bytes:"));
 
-    sprintf(cmd, "hostapd_cli -i %s list_sta | wc -l | tr -d '\n'", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
-    sscanf(buf, "%lu", &output_struct->wifi_Associations);
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "list_sta", raw, sizeof(raw));
+        output_struct->wifi_Associations = (ULONG)_count_lines(raw);
+    }
 
 #if 0
     //TODO: need to revisit below implementation
@@ -5219,8 +5467,14 @@ INT wifi_setRadioTxChainMask(INT radioIndex, INT numStreams)
     wifi_setRadioEnable(radioIndex, FALSE);
 
     phyId = radio_index_to_phy(radioIndex);
-    sprintf(cmd, "iw phy%d set antenna 0x%x 2>&1", phyId, numStreams);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char phy[16], mask[16];
+        char *argv[] = {"iw", phy, "set", "antenna", mask, NULL};
+        snprintf(phy, sizeof(phy), "phy%d", phyId);
+        snprintf(mask, sizeof(mask), "0x%x", numStreams);
+        _exec_read_err(argv, buf, sizeof(buf));
+        snprintf(cmd, sizeof(cmd), "iw %s set antenna %s", phy, mask);
+    }
 
     if (strlen(buf) > 0) {
         fprintf(stderr, "%s: cmd %s error, output: %s\n", __func__, cmd, buf);
@@ -5446,8 +5700,7 @@ INT wifi_deleteAp(INT apIndex)
     if (wifi_setApEnable(apIndex, FALSE) != RETURN_OK)
         return RETURN_ERR;
 
-    snprintf(cmd,sizeof(cmd),  "iw %s del", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    _iw_del(interface_name);
 
     wifi_removeApSecVaribles(apIndex);
     return RETURN_OK;
@@ -5475,7 +5728,11 @@ INT wifi_getIndexFromName(CHAR *inputSsidString, INT *output_int)
     char *apIndex_str = NULL;
     bool enable = FALSE;
 
+    if (inputSsidString == NULL || output_int == NULL)
+        return RETURN_ERR;
 #ifdef DYNAMIC_IF_NAME
+    if (wifi_isSafeIfName(inputSsidString))
+    {
     snprintf(cmd, sizeof(cmd), "grep -rn ^interface=%s$ /nvram/hostapd*.conf | cut -d '.' -f1 | cut -d 'd' -f2 | tr -d '\\n'", inputSsidString);
     _syscmd(cmd, buf, sizeof(buf));
 
@@ -5483,6 +5740,7 @@ INT wifi_getIndexFromName(CHAR *inputSsidString, INT *output_int)
         apIndex_str = strtok(buf, "\n");
         *output_int = strtoul(apIndex_str, NULL, 10);
         return RETURN_OK;
+    }
     }
 #endif
     // If interface name is not in hostapd config, the caller maybe wifi agent to generate data model.
@@ -5862,9 +6120,11 @@ INT wifi_getApNumDevicesAssociated(INT apIndex, ULONG *output_ulong)
     //sprintf(cmd, "iw dev %s station dump | grep Station | wc -l", interface_name);//alternate method
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i %s list_sta | wc -l", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
-    sscanf(buf,"%lu", output_ulong);
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "list_sta", raw, sizeof(raw));
+        *output_ulong = (ULONG)_count_lines(raw);
+    }
 
     return RETURN_OK;
 }
@@ -5910,8 +6170,10 @@ INT wifi_kickApAssociatedDevice(INT apIndex, CHAR *client_mac)
         return RETURN_ERR;
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(buf, sizeof(buf), "hostapd_cli -i%s disassociate %s", interface_name, client_mac);
-    _syscmd(buf, buf, sizeof(buf));
+    {
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "disassociate", client_mac, NULL};
+        _exec_read(argv, buf, sizeof(buf));
+    }
 
     return RETURN_OK;
 }
@@ -5943,8 +6205,11 @@ INT wifi_getApAclDevices(INT apIndex, CHAR *macArray, UINT buf_size)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i %s accept_acl SHOW | awk '{print $1}'", interface_name);
-    ret = _syscmd(cmd,macArray,buf_size);
+    {
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "accept_acl", "SHOW", NULL};
+        ret = _exec_read(argv, macArray, buf_size);
+        _first_column(macArray);
+    }
     if (ret != 0)
         return RETURN_ERR;
 
@@ -5959,8 +6224,11 @@ INT wifi_getApDenyAclDevices(INT apIndex, CHAR *macArray, UINT buf_size)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i %s deny_acl SHOW | awk '{print $1}'", interface_name);
-    ret = _syscmd(cmd,macArray,buf_size);
+    {
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "deny_acl", "SHOW", NULL};
+        ret = _exec_read(argv, macArray, buf_size);
+        _first_column(macArray);
+    }
     if (ret != 0)
         return RETURN_ERR;
 
@@ -5977,9 +6245,7 @@ INT wifi_getApDevicesAssociated(INT apIndex, CHAR *macArray, UINT buf_size)
         return RETURN_ERR;
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i %s list_sta", interface_name);
-    //sprintf(buf,"iw dev %s station dump | grep Station  | cut -d ' ' -f2", interface_name);//alternate method
-    _syscmd(cmd, macArray, buf_size);
+    _hostapd_cli(interface_name, "list_sta", macArray, buf_size);
 
     return RETURN_OK;
 }
@@ -6293,8 +6559,10 @@ INT wifi_setApMacAddressControlMode(INT apIndex, INT filterMode)
         char cmd_out[128] = {0};
         if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
             return RETURN_ERR;
-        snprintf(cmd, sizeof(cmd), "hostapd_cli -i %s deny_acl CLEAR 2> /dev/null", interface_name);
-        _syscmd(cmd, cmd_out, sizeof(cmd_out));
+        {
+            char *argv[] = {"hostapd_cli", "-i", interface_name, "deny_acl", "CLEAR", NULL};
+            _exec_read(argv, cmd_out, sizeof(cmd_out));
+        }
         memset(cmd, 0, sizeof(cmd));
         // Delete deny_mac_file in hostapd configuration
         snprintf(cmd, sizeof(cmd), "sed -i '/deny_mac_file=/d' %s%d.conf ", CONFIG_PREFIX, apIndex);
@@ -6527,13 +6795,8 @@ INT wifi_setApEnable(INT apIndex, BOOL enable)
         sprintf(cmd, "hostapd_cli -i global raw REMOVE %s", interface_name);
         _syscmd(cmd, buf, sizeof(buf));
         if (!(apIndex/max_radio_num)) {
-	        sprintf(cmd, "iw %s del", interface_name);
-	        _syscmd(cmd, buf, sizeof(buf));
-            if (single_wiphy)
-                sprintf(cmd, "iw phy phy0 interface add %s type __ap radios %d", interface_name, radioIndex);
-            else
-	            sprintf(cmd, "iw phy phy%d interface add %s type __ap", phyId, interface_name);
-	        _syscmd(cmd, buf, sizeof(buf));
+	        _iw_del(interface_name);
+	        _iw_add_ap(phyId, interface_name, radioIndex);
         }
         if (single_wiphy)
             sprintf(cmd, "hostapd_cli -i global raw ADD bss_config=phy0.%d:%s", radioIndex, config_file);
@@ -6813,8 +7076,12 @@ INT wifi_setApWmmOgAckPolicy(INT apIndex, INT class, BOOL ackPolicy)  //RDKB
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "iw dev %s set noack_map 0x%04x\n", interface_name, bitmap);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char bm[16];
+        char *argv[] = {"iw", "dev", interface_name, "set", "noack_map", bm, NULL};
+        snprintf(bm, sizeof(bm), "0x%04x", bitmap);
+        _exec_read(argv, buf, sizeof(buf));
+    }
 
     WIFI_ENTRY_EXIT_DEBUG("Exiting %s:%d\n", __func__, __LINE__);
     return RETURN_OK;
@@ -7144,6 +7411,9 @@ INT wifi_setApSecurityPreSharedKey(INT apIndex, CHAR *preSharedKey)
         wifi_dbg_printf("\nCannot Set Preshared Key length of preshared key should be 64 chars\n");
         return RETURN_ERR;
     }
+    /* A raw PSK is 64 hex digits; anything else could inject config lines */
+    if (strspn(preSharedKey, "0123456789abcdefABCDEF") != 64)
+        return RETURN_ERR;
     params.value = preSharedKey;
     sprintf(config_file,"%s%d.conf",CONFIG_PREFIX,apIndex);
     ret = wifi_hostapdWrite(config_file, &params, 1);
@@ -7557,8 +7827,11 @@ INT wifi_getApWpsEnable(INT apIndex, BOOL *output_bool)
     *output_bool=FALSE;
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_OK;
-    sprintf(cmd,"hostapd_cli -i %s get_config | grep wps_state | cut -d '=' -f2", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "get_config", raw, sizeof(raw));
+        _kv_get(raw, "wps_state", buf, sizeof(buf));
+    }
     if(strstr(buf, "configured"))
         *output_bool=TRUE;
 
@@ -7722,8 +7995,11 @@ INT wifi_getApWpsConfigurationState(INT apIndex, CHAR *output_string)
     snprintf(output_string, 32, "Not configured");
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i %s get_config | grep wps_state | cut -d'=' -f2", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "get_config", raw, sizeof(raw));
+        _kv_get(raw, "wps_state", buf, sizeof(buf));
+    }
 
     if(!strncmp(buf, "configured", 10))
         snprintf(output_string, 32, "Configured");
@@ -7760,8 +8036,10 @@ INT wifi_setApWpsEnrolleePin(INT apIndex, CHAR *pin)
             if (!isdigit((unsigned char)pin[pi])) return RETURN_ERR;
     }
 
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i%s wps_pin any %s", interface_name, pin);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "wps_pin", "any", (char *)pin, NULL};
+        _exec_read(argv, buf, sizeof(buf));
+    }
     if((strstr(buf, "OK"))!=NULL)
         return RETURN_OK;
 
@@ -7787,8 +8065,9 @@ INT wifi_setApWpsButtonPush(INT apIndex)
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
 
-    snprintf(cmd, sizeof(cmd), "sleep 1 && hostapd_cli -i%s wps_cancel && hostapd_cli -i%s wps_pbc", interface_name, interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    sleep(1);
+    if (_hostapd_cli(interface_name, "wps_cancel", buf, sizeof(buf)) == 0)
+        _hostapd_cli(interface_name, "wps_pbc", buf, sizeof(buf));
 
     if((strstr(buf, "OK"))!=NULL)
         return RETURN_OK;
@@ -7804,8 +8083,7 @@ INT wifi_cancelApWPS(INT apIndex)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "hostapd_cli -i%s wps_cancel", interface_name);
-    _syscmd(cmd,buf, sizeof(buf));
+    _hostapd_cli(interface_name, "wps_cancel", buf, sizeof(buf));
 
     if((strstr(buf, "OK"))!=NULL)
         return RETURN_OK;
@@ -8211,7 +8489,9 @@ int wifihal_interfacestatus(CHAR *wifi_status,CHAR *interface_name)
     int count = 0;
 
     WIFI_ENTRY_EXIT_DEBUG("Inside %s:%d\n",__func__, __LINE__);
-    sprintf(cmd, "ifconfig %s | grep RUNNING | tr -s ' ' | cut -d ' ' -f4", interface_name);
+    if (!is_valid_ifname(interface_name))
+        return RETURN_ERR;
+    snprintf(cmd, sizeof(cmd), "ifconfig %s | grep RUNNING | tr -s ' ' | cut -d ' ' -f4", interface_name);
     fp = popen(cmd,"r");
     if(fp == NULL)
     {
@@ -8859,8 +9139,10 @@ INT wifi_ifConfigUp(INT apIndex)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "ifconfig %s up 2>/dev/null", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char *argv[] = {"ifconfig", interface_name, "up", NULL};
+        _exec_read(argv, buf, sizeof(buf));
+    }
     return 0;
 }
 
@@ -8896,8 +9178,12 @@ INT wifi_pushChannel(INT radioIndex, UINT channel)
     apIndex=(radioIndex==0)?0:1;	
     if (wifi_GetInterfaceName(radioIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "iwconfig %s freq %d",interface_name,channel);
-    _syscmd(cmd,buf, sizeof(buf));
+    {
+        char freq_str[16];
+        char *argv[] = {"iwconfig", interface_name, "freq", freq_str, NULL};
+        snprintf(freq_str, sizeof(freq_str), "%d", channel);
+        _exec_read(argv, buf, sizeof(buf));
+    }
 
     return 0;
 }
@@ -10070,8 +10356,11 @@ INT wifi_getSSIDNameStatus(INT apIndex, CHAR *output_string)
 
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    snprintf(cmd, sizeof(cmd), "hostapd_cli  -i %s get_config | grep ^ssid | cut -d '=' -f2 | tr -d '\n'", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char raw[4096] = {0};
+        _hostapd_cli(interface_name, "get_config", raw, sizeof(raw));
+        _kv_get(raw, "ssid", buf, sizeof(buf));
+    }
 
     //size of SSID name restricted to value less than 32 bytes
     snprintf(output_string, 32, "%s", buf);
@@ -10705,12 +10994,18 @@ INT wifi_startNeighborScan(INT apIndex, wifi_neighborScanMode_t scan_mode, INT d
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
 
-    if (freq)
-        snprintf(cmd, sizeof(cmd), "iw dev %s scan trigger duration %d freq %d", interface_name, dwell_time, freq);
-    else
-        snprintf(cmd, sizeof(cmd), "iw dev %s scan trigger duration %d", interface_name, dwell_time);
-
-    _syscmd(cmd, buf, sizeof(buf));
+    {
+        char dwell[16], freq_str[16];
+        char *argv[] = {"iw", "dev", interface_name, "scan", "trigger", "duration", dwell,
+                        NULL, NULL, NULL};
+        snprintf(dwell, sizeof(dwell), "%d", dwell_time);
+        if (freq) {
+            snprintf(freq_str, sizeof(freq_str), "%d", freq);
+            argv[7] = "freq";
+            argv[8] = freq_str;
+        }
+        _exec_read(argv, buf, sizeof(buf));
+    }
     WIFI_ENTRY_EXIT_DEBUG("Exiting %s:%d\n",__func__, __LINE__);
 
     return RETURN_OK;
@@ -12411,8 +12706,10 @@ INT wifi_pushMultiPskKeys(INT apIndex, wifi_key_multi_psk_t *keys, INT keysNumbe
     //reload file
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i%s raw RELOAD_WPA_PSK", interface_name);
-    _syscmd(cmd, out, 64);
+    {
+        char *argv[] = {"hostapd_cli", "-i", interface_name, "raw", "RELOAD_WPA_PSK", NULL};
+        _exec_read(argv, out, 64);
+    }
     return RETURN_OK;
 }
 
@@ -12499,8 +12796,24 @@ INT wifi_setNeighborReports(UINT apIndex,
     wifi_dbg_printf("\n[%s]: removing all neighbors from %s\n", __func__, interface_name);
     if (wifi_GetInterfaceName(apIndex, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli show_neighbor -i %s | awk '{print $1 \" \" $2}' | xargs -n2 -r hostapd_cli remove_neighbor -i %s",interface_name,interface_name);
-    system(cmd);
+    if (!wifi_isSafeIfName(interface_name))
+        return RETURN_ERR;
+    {
+        char list[4096];
+        char *save = NULL, *line;
+        char *const show_argv[] = { "hostapd_cli", "show_neighbor", "-i", interface_name, NULL };
+
+        if (_exec_read(show_argv, list, sizeof(list)) != RETURN_ERR) {
+            for (line = strtok_r(list, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+                char nb_bssid[18] = {0}, nb_ssid[128] = {0};
+                if (sscanf(line, "%17s %127s", nb_bssid, nb_ssid) != 2 || !is_valid_mac(nb_bssid))
+                    continue;
+                char *const rm_argv[] = { "hostapd_cli", "remove_neighbor", nb_bssid, nb_ssid,
+                                          "-i", interface_name, NULL };
+                _exec_read(rm_argv, cmd, sizeof(cmd));
+            }
+        }
+    }
 
     for(unsigned int i = 0; i < numNeighborReports; i++)
     {
@@ -12534,17 +12847,14 @@ INT wifi_setNeighborReports(UINT apIndex,
                 neighborReports[i].channel,
                 neighborReports[i].phyTable);
 
-        snprintf(cmd, sizeof(cmd),
-                "hostapd_cli set_neighbor "
-                "%s "                        // bssid
-                "ssid=%s "                   // ssid
-                "nr=%s "                    // nr
-                "-i %s",
-                bssid,hex_ssid,nr, interface_name);
-
-        if (WEXITSTATUS(system(cmd)) != 0)
         {
-            wifi_dbg_printf("\n[%s]: %s failed",__func__,cmd);
+            char ssid_arg[sizeof(hex_ssid) + 8], nr_arg[sizeof(nr) + 8];
+            snprintf(ssid_arg, sizeof(ssid_arg), "ssid=%s", hex_ssid);
+            snprintf(nr_arg, sizeof(nr_arg), "nr=%s", nr);
+            char *const set_argv[] = { "hostapd_cli", "set_neighbor", bssid, ssid_arg, nr_arg,
+                                       "-i", interface_name, NULL };
+            if (_exec_read(set_argv, cmd, sizeof(cmd)) != 0)
+                wifi_dbg_printf("\n[%s]: set_neighbor %s failed", __func__, bssid);
         }
     }
 
@@ -13703,6 +14013,11 @@ static int prepareInterface(UINT apIndex, char *new_interface)
 
     snprintf(config_file, sizeof(config_file), "%s%d.conf", CONFIG_PREFIX, apIndex);
     wifi_hostapdRead(config_file, "interface", cur_interface, sizeof(cur_interface));
+    cur_interface[sizeof(cur_interface) - 1] = '\0';
+
+    /* new_interface comes from the caller (vap_name): never let it reach a shell unchecked */
+    if (!wifi_isSafeIfName(new_interface) || !wifi_isSafeIfName(cur_interface))
+        return RETURN_ERR;
 
     if (strncmp(cur_interface, new_interface, sizeof(cur_interface)) != 0) {
         wifi_getMaxRadioNumber(&max_radio_num);
@@ -13711,11 +14026,8 @@ static int prepareInterface(UINT apIndex, char *new_interface)
         // disable and del old interface, then add new interface
         wifi_setApEnable(apIndex, FALSE);
         if (!(apIndex/max_radio_num)) {
-            if (single_wiphy)
-                snprintf(cmd, sizeof(cmd), "iw %s del && iw phy0 interface add %s type __ap radios %d", cur_interface, new_interface, radioIndex);
-            else
-                snprintf(cmd, sizeof(cmd), "iw %s del && iw phy%d interface add %s type __ap", cur_interface, phyIndex, new_interface);
-            _syscmd(cmd, buf, sizeof(buf));
+            _iw_del(cur_interface);
+            _iw_add_ap(phyIndex, new_interface, radioIndex);
         }
     }
     // update the vap status file
@@ -14541,8 +14853,7 @@ INT wifi_getApAssociatedDevice(INT ap_index, mac_address_t *output_deviceMacAddr
 
     if (wifi_GetInterfaceName(ap_index, interface_name) != RETURN_OK)
         return RETURN_ERR;
-    sprintf(cmd, "hostapd_cli -i %s list_sta", interface_name);
-    _syscmd(cmd, buf, sizeof(buf));
+    _hostapd_cli(interface_name, "list_sta", buf, sizeof(buf));
 
     mac_addr = strtok(buf, "\n");
     for (int i = 0; i < maxNumDevices && mac_addr != NULL; i++) {
